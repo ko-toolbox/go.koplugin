@@ -12,6 +12,17 @@ local C_STONE_EDGE   = Blitbuffer.COLOR_BLACK
 local C_LAST_MOVE      = Blitbuffer.COLOR_GRAY_9
 local C_STAR_POINT       = Blitbuffer.COLOR_BLACK
 
+-- A cross over a stone the players marked dead: white on a black stone, black
+-- on a white one. Blitbuffer has no line primitive, so it is short rects
+-- stepped along both diagonals.
+local function paintCross(bb, cx, cy, half, thickness, color)
+    local o = math.floor(thickness / 2)
+    for i = -half, half do
+        bb:paintRect(cx + i - o, cy + i - o, thickness, thickness, color)
+        bb:paintRect(cx + i - o, cy - i - o, thickness, thickness, color)
+    end
+end
+
 -- ---------------------------------------------------------------------------
 -- GoBoardWidget — Go is played on the intersections of an n×n grid of
 -- lines, not inside filled cells, so this widget draws its own grid rather
@@ -136,11 +147,30 @@ function GoBoardWidget:paintTo(bb, x, y)
         end
     end
 
-    -- Last-move marker
-    if board.last_move then
+    -- Last-move marker, but not on a stone the players marked dead: the dot
+    -- would sit under the cross and show as a grey patch around it.
+    if board.last_move
+       and not (board.dead and board:isDead(board.last_move.r, board.last_move.c)) then
         local px, py = self:_toXY(board.last_move.r, board.last_move.c)
         local r2 = math.max(2, math.floor(self.stone_r * 0.35))
         bb:paintCircle(x + px, y + py, r2, C_LAST_MOVE)
+    end
+
+    -- Dead stones, while the players settle the score: a cross on the stone
+    -- itself, since a tap that only moves a number is no answer at all. Drawn
+    -- after the last-move marker so the dot cannot sit on top of it.
+    if board.dead then
+        local half = math.max(2, math.floor(self.stone_r * 0.55))
+        local thick = math.max(1, math.floor(self.cell * 0.05))
+        for r = 1, n do
+            for c = 1, n do
+                if board:isDead(r, c) then
+                    local px, py = self:_toXY(r, c)
+                    paintCross(bb, x + px, y + py, half, thick,
+                               board.grid[r][c] == 1 and C_BG or C_STONE_EDGE)
+                end
+            end
+        end
     end
 
     -- Suggested move: a thick ring where the stone would go.

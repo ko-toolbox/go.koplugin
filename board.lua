@@ -17,6 +17,15 @@ for _, cfg in ipairs(SIZES) do SIZE_MAP[cfg.id] = cfg end
 local DEFAULT_SIZE = "9x9"
 local KOMI = 6.5
 
+-- Komi is always a half point (n + 0.5): a whole number could leave the game
+-- level, and a tie cannot be awarded to anyone. Everything that sets a komi
+-- goes through here, saved games included.
+local function snapKomi(komi)
+    komi = tonumber(komi)
+    if not komi then return KOMI end
+    return math.floor(komi) + 0.5
+end
+
 local function getSizeConfig(id)
     return SIZE_MAP[id] or SIZE_MAP[DEFAULT_SIZE]
 end
@@ -59,11 +68,13 @@ GoBoard.KOMI = KOMI
 function GoBoard:new(opts)
     opts = opts or {}
     local obj = setmetatable({}, self)
-    obj:reset(opts.size_id)
+    obj:reset(opts.size_id, opts.komi)
     return obj
 end
 
-function GoBoard:reset(size_id)
+-- One game: board, turn and score. komi is per game (the screen keeps the
+-- setting), so a saved game is scored with the komi it was played with.
+function GoBoard:reset(size_id, komi)
     local cfg = getSizeConfig(size_id or self.size_id)
     self.size_id           = cfg.id
     self.n                 = cfg.n
@@ -76,6 +87,8 @@ function GoBoard:reset(size_id)
     self.last_move                   = nil
     self.ko_forbidden_hash             = nil
     self.final_score                     = nil
+    self.komi                             = snapKomi(komi or self.komi)
+    self.dead                              = {}
 end
 
 -- Orthogonal flood-fill of the group containing (r,c) on `grid` (a scratch
@@ -226,9 +239,12 @@ function GoBoard:pass()
     self.ko_forbidden_hash = nil
     self.last_move = nil
     if self.pass_count >= 2 then
-        self.status = "ended"
+        -- Scoring, not the result: dead stones still on the board have to be
+        -- agreed on before the score means anything (see toggleDead).
+        self.status = "scoring"
+        self.dead = {}
         self:computeWinner()
-        return "ended"
+        return "scoring"
     end
     self.turn = (self.turn == "black") and "white" or "black"
     return "ok"
@@ -364,22 +380,33 @@ function GoBoard:getAIMove()
     return best
 end
 
+-- Chinese area scoring: stones plus empty regions that only one colour
+-- borders. Stones marked dead count as if already removed, so the points they
+-- held become territory of whoever surrounds them.
 function GoBoard:scoreTerritory()
     local n = self.n
+    local grid = self.grid
+    if next(self.dead) then
+        grid = copyGrid(self.grid, n)
+        for key in pairs(self.dead) do
+            local r, c = math.floor(key / 1000), key % 1000
+            if grid[r] and grid[r][c] then grid[r][c] = EMPTY end
+        end
+    end
     local visited = {}
     for r = 1, n do visited[r] = {} end
     local score = { black = 0, white = 0 }
 
     for r = 1, n do
         for c = 1, n do
-            if self.grid[r][c] == BLACK then score.black = score.black + 1
-            elseif self.grid[r][c] == WHITE then score.white = score.white + 1 end
+            if grid[r][c] == BLACK then score.black = score.black + 1
+            elseif grid[r][c] == WHITE then score.white = score.white + 1 end
         end
     end
 
     for r = 1, n do
         for c = 1, n do
-            if self.grid[r][c] == EMPTY and not visited[r][c] then
+            if grid[r][c] == EMPTY and not visited[r][c] then
                 local region_size = 0
                 local borders = {}
                 local stack = { { r, c } }
@@ -391,7 +418,7 @@ function GoBoard:scoreTerritory()
                     for _, d in ipairs(DIRS4) do
                         local nr, nc = cr + d[1], cc + d[2]
                         if inBounds(nr, nc, n) then
-                            local v = self.grid[nr][nc]
+                            local v = grid[nr][nc]
                             if v == EMPTY then
                                 if not visited[nr][nc] then
                                     visited[nr][nc] = true
@@ -415,10 +442,280 @@ function GoBoard:scoreTerritory()
     return score
 end
 
+-- Changing komi after the end re-scores the game, so the result line follows
+-- the setting straight away.
+function GoBoard:setKomi(komi)
+    self.komi = snapKomi(komi)
+    if self.status == "ended" or self.status == "scoring" then
+        self:computeWinner()
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Scoring phase
+--
+-- Whether a group is alive cannot be decided from the position alone -- every
+-- Go server asks the players instead -- so a double pass opens a scoring
+-- phase: taps mark a group dead, the score follows, and finish() settles it.
+-- ---------------------------------------------------------------------------
+
+function GoBoard:isDead(r, c)
+    return self.dead[r * 1000 + c] == true
+end
+
+-- Marks the whole group at (r,c) dead, or brings it back if it already is.
+-- Returns true when there was a stone there to mark.
+function GoBoard:toggleDead(r, c)
+    if self.status ~= "scoring" then return false end
+    if self.grid[r][c] == EMPTY then return false end
+    local group = self:getGroup(self.grid, r, c)
+    if not group then return false end
+    local mark = not self:isDead(r, c)
+    for _, stone in ipairs(group.stones) do
+        local key = stone[1] * 1000 + stone[2]
+        if mark then self.dead[key] = true else self.dead[key] = nil end
+    end
+    self:computeWinner()
+    return true
+end
+
+-- Eye space: an empty region that borders this colour alone and does not
+-- touch the edge of the board, i.e. somewhere the group could still make a
+-- second eye. A group with any of that is left alone -- big eyes and
+-- invulnerable shapes count, which is why this is not a count of "two eyes".
+function GoBoard:_hasEnclosedSpace(group, color)
+    local n = self.n
+    local seen = {}
+    for _, stone in ipairs(group.stones) do
+        for _, d in ipairs(DIRS4) do
+            local r, c = stone[1] + d[1], stone[2] + d[2]
+            if inBounds(r, c, n) and self.grid[r][c] == EMPTY
+               and not seen[r * 1000 + c] then
+                local borders, edge = {}, false
+                local stack = { { r, c } }
+                seen[r * 1000 + c] = true
+                while #stack > 0 do
+                    local cell = table.remove(stack)
+                    local cr, cc = cell[1], cell[2]
+                    if cr == 1 or cc == 1 or cr == n or cc == n then edge = true end
+                    for _, e in ipairs(DIRS4) do
+                        local nr, nc = cr + e[1], cc + e[2]
+                        if not inBounds(nr, nc, n) then
+                            edge = true
+                        elseif self.grid[nr][nc] == EMPTY then
+                            if not seen[nr * 1000 + nc] then
+                                seen[nr * 1000 + nc] = true
+                                stack[#stack + 1] = { nr, nc }
+                            end
+                        else
+                            borders[self.grid[nr][nc]] = true
+                        end
+                    end
+                end
+                if not edge and borders[color] and not borders[(color == BLACK) and WHITE or BLACK] then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- True when every point the group touches, once the group itself is lifted off
+-- the board, belongs to the opponent alone: the group is inside their
+-- position, with nowhere left to make a second eye.
+function GoBoard:_isSealedIn(group, color)
+    local n = self.n
+    local opp = (color == BLACK) and WHITE or BLACK
+    local scratch = copyGrid(self.grid, n)
+    for _, stone in ipairs(group.stones) do
+        scratch[stone[1]][stone[2]] = EMPTY
+    end
+    local seen = {}
+    for _, stone in ipairs(group.stones) do
+        local r, c = stone[1], stone[2]
+        if not seen[r * 1000 + c] then
+            local borders, edge = {}, false
+            local stack = { { r, c } }
+            seen[r * 1000 + c] = true
+            while #stack > 0 do
+                local cell = table.remove(stack)
+                local cr, cc = cell[1], cell[2]
+                if cr == 1 or cc == 1 or cr == n or cc == n then edge = true end
+                for _, d in ipairs(DIRS4) do
+                    local nr, nc = cr + d[1], cc + d[2]
+                    if inBounds(nr, nc, n) then
+                        local v = scratch[nr][nc]
+                        if v == EMPTY then
+                            if not seen[nr * 1000 + nc] then
+                                seen[nr * 1000 + nc] = true
+                                stack[#stack + 1] = { nr, nc }
+                            end
+                        else
+                            borders[v] = true
+                        end
+                    end
+                end
+            end
+            -- Reaching the edge means it is not enclosed at all: lifting a
+            -- wall joins the two sides of it, which is not a surround.
+            if edge or borders[color] or not borders[opp] then return false end
+        end
+    end
+    return true
+end
+
+-- The liberties of the group at (r,c) on `grid`, as a list.
+function GoBoard:_libertiesOf(grid, r, c, color)
+    local n = self.n
+    local seen, libs = {}, {}
+    local stack = { { r, c } }
+    seen[r * 1000 + c] = true
+    while #stack > 0 do
+        local cell = table.remove(stack)
+        for _, d in ipairs(DIRS4) do
+            local nr, nc = cell[1] + d[1], cell[2] + d[2]
+            if inBounds(nr, nc, n) then
+                local v = grid[nr][nc]
+                if v == EMPTY then
+                    if not seen[nr * 1000 + nc] then
+                        seen[nr * 1000 + nc] = true
+                        libs[#libs + 1] = { nr, nc }
+                    end
+                elseif v == color and not seen[nr * 1000 + nc] then
+                    seen[nr * 1000 + nc] = true
+                    stack[#stack + 1] = { nr, nc }
+                end
+            end
+        end
+    end
+    return libs
+end
+
+-- Play colour at (r,c) on `grid`, capturing whatever that surrounds. False if
+-- the move would be suicide.
+function GoBoard:_playOn(grid, r, c, color)
+    local n = self.n
+    local opp = (color == BLACK) and WHITE or BLACK
+    grid[r][c] = color
+    local captured = false
+    for _, d in ipairs(DIRS4) do
+        local nr, nc = r + d[1], c + d[2]
+        if inBounds(nr, nc, n) and grid[nr][nc] == opp then
+            if #self:_libertiesOf(grid, nr, nc, opp) == 0 then
+                captured = true
+                local group = self:getGroup(grid, nr, nc)
+                if group then
+                    for _, st in ipairs(group.stones) do grid[st[1]][st[2]] = EMPTY end
+                end
+            end
+        end
+    end
+    local libs = #self:_libertiesOf(grid, r, c, color)
+    if libs == 0 and not captured then
+        grid[r][c] = EMPTY
+        return false
+    end
+    return true
+end
+
+-- Can the opponent fill every liberty of this group, with captures resolved and
+-- suicide refused? That is the question a filled board actually asks: with no
+-- room for territory, a group lives or dies by whether it can be taken.
+function GoBoard:_canBeFilledBy(group, color)
+    local n = self.n
+    local opp = (color == BLACK) and WHITE or BLACK
+    local scratch = copyGrid(self.grid, n)
+    local r0, c0 = group.stones[1][1], group.stones[1][2]
+    for _ = 1, 2 * n * n do
+        if scratch[r0][c0] ~= color then return true end
+        local libs = self:_libertiesOf(scratch, r0, c0, color)
+        if #libs == 0 then return false end
+        local played = false
+        for _, l in ipairs(libs) do
+            if self:_playOn(scratch, l[1], l[2], opp) then played = true; break end
+        end
+        if not played then return false end
+    end
+    return scratch[r0][c0] ~= color
+end
+
+-- Marks the groups that look dead without an argument: no eyes, and no point
+-- left to play in but the opponent's. Everything else is left to the players.
+-- Returns how many groups it marked.
+function GoBoard:suggestDead()
+    if self.status ~= "scoring" then return 0 end
+    local n = self.n
+    local seen = {}
+    local marked = 0
+    for r = 1, n do
+        for c = 1, n do
+            if self.grid[r][c] ~= EMPTY and not seen[r * 1000 + c] then
+                local color = self.grid[r][c]
+                local group = self:getGroup(self.grid, r, c)
+                for _, stone in ipairs(group.stones) do
+                    seen[stone[1] * 1000 + stone[2]] = true
+                end
+                -- Sparse board: a group sealed inside the opponent's area is
+                -- the classic dead stone, and the surround is what says so.
+                -- Filled board: no room left to make territory, so the answer
+                -- is whether the group can actually be captured.
+                local stones = 0
+                for rr = 1, n do
+                    for cc = 1, n do
+                        if self.grid[rr][cc] ~= EMPTY then stones = stones + 1 end
+                    end
+                end
+                local filled = stones * 2 >= n * n
+                local dead = false
+                if not self:_hasEnclosedSpace(group, color) then
+                    dead = filled and self:_canBeFilledBy(group, color)
+                           or (not filled and self:_isSealedIn(group, color))
+                end
+                if dead then
+                    for _, stone in ipairs(group.stones) do
+                        self.dead[stone[1] * 1000 + stone[2]] = true
+                    end
+                    marked = marked + 1
+                end
+            end
+        end
+    end
+    self:computeWinner()
+    return marked
+end
+
+-- Back to play: the players disagree about a group, so the position stands and
+-- it is the turn of whoever did not make the pass that ended it.
+function GoBoard:resume()
+    if self.status ~= "scoring" then return false end
+    self.status = "playing"
+    self.dead = {}
+    self.pass_count = 0
+    self.final_score = nil
+    self.winner = nil
+    self.turn = (self.turn == "black") and "white" or "black"
+    return true
+end
+
+-- Settles the game with the score as it stands.
+function GoBoard:finish()
+    if self.status ~= "scoring" then return false end
+    self:computeWinner()
+    self.status = "ended"
+    return true
+end
+
 function GoBoard:computeWinner()
     local score = self:scoreTerritory()
-    self.final_score = { black = score.black, white = score.white + KOMI }
-    self.winner = (self.final_score.black > self.final_score.white) and "black" or "white"
+    self.final_score = { black = score.black, white = score.white + self.komi }
+    if self.final_score.black > self.final_score.white then
+        self.winner = "black"
+    elseif self.final_score.white > self.final_score.black then
+        self.winner = "white"
+    else
+        self.winner = "draw"   -- only reachable with a whole-number komi
+    end
     return self.final_score
 end
 
@@ -428,6 +725,8 @@ end
 
 function GoBoard:serialize()
     local n = self.n
+    local dead = {}
+    for key in pairs(self.dead) do dead[#dead + 1] = key end
     local flat = {}
     for r = 1, n do
         for c = 1, n do flat[#flat + 1] = self.grid[r][c] end
@@ -443,6 +742,8 @@ function GoBoard:serialize()
         pass_count        = self.pass_count,
         ko_forbidden_hash = self.ko_forbidden_hash,
         final_score       = self.final_score,
+        komi              = self.komi,
+        dead              = dead,
     }
 end
 
@@ -472,6 +773,9 @@ function GoBoard:load(data)
     self.pass_count         = data.pass_count or 0
     self.ko_forbidden_hash    = data.ko_forbidden_hash
     self.final_score             = data.final_score
+    self.komi                    = snapKomi(data.komi or self.komi)
+    self.dead                    = {}
+    for _, key in ipairs(data.dead or {}) do self.dead[key] = true end
     self.last_move                 = nil
     return true
 end

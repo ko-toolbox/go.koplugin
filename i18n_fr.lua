@@ -19,4 +19,9 @@ return {
     ["Suggest a move"] = { fr = "Suggérer un coup", es = "Sugerir una jugada", de = "Zug vorschlagen" },
     ["Thinking…"] = { fr = "Réflexion…", es = "Pensando…", de = "Denke nach…" },
     ["Suggested move highlighted"] = { fr = "Coup suggéré en surbrillance", es = "Jugada sugerida resaltada", de = "Vorgeschlagener Zug hervorgehoben" },
+    ["Score"] = { fr = "Compter", es = "Puntuar", de = "Zählen" },
+    ["Black %1  White %2 — tap dead stones, then Score"] = { fr = "Noir %1  Blanc %2 — touchez les pierres mortes, puis Compter", es = "Negro %1  Blanco %2 — toque las piedras muertas y luego Puntuar", de = "Schwarz %1  Weiß %2 — tote Steine antippen, dann Zählen" },
+    ["Both players passed. Groups that look dead are crossed out — tap to change, then Score, or keep playing."] = { fr = "Les deux joueurs ont passé. Les groupes qui semblent morts sont barrés — touchez pour changer, puis Compter, ou continuez à jouer.", es = "Ambos jugadores pasaron. Los grupos que parecen muertos están tachados — toque para cambiar y luego Puntuar, o siga jugando.", de = "Beide Spieler haben gepasst. Tote Gruppen sind durchgestrichen — zum Ändern antippen, dann Zählen oder weiterspielen." },
+    ["Keep playing"] = { fr = "Continuer à jouer", es = "Seguir jugando", de = "Weiterspielen" },
+    ["Draw: Black %1  White %2"] = { fr = "Partie nulle : Noir %1  Blanc %2", es = "Empate: Negro %1  Blanco %2", de = "Unentschieden: Schwarz %1  Weiß %2" },
 }
