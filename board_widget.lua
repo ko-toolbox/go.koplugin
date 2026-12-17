@@ -13,6 +13,68 @@ local C_LAST_MOVE      = Blitbuffer.COLOR_GRAY_9
 local C_STAR_POINT       = Blitbuffer.COLOR_BLACK
 
 -- ---------------------------------------------------------------------------
+-- Soft stone edge
+--
+-- paintCircle is Bresenham: its rim steps a whole pixel at a time, which at
+-- stone size on a 300 dpi e-ink panel reads as a jagged polygon, not a circle.
+-- The disc is still filled by paintCircle, one pixel short; the last pixel and
+-- a half is a blended band, from a table built once per radius. The band is
+-- about 3/r of the disc's pixels, and each is a read-modify-write rather than
+-- a write, so a repaint costs roughly half again as much as the fill alone.
+--
+-- The band blends into whatever is underneath, so a stone's edge does not
+-- paint over the grid line it sits on. On a buffer that reports itself
+-- inverted, getPixel returns a copy and the blend is lost: a hard edge, as
+-- before, rather than a wrong one.
+-- ---------------------------------------------------------------------------
+
+local band_cache = {}
+
+-- { dx, dy, distance } for the pixels of the annulus [from, to], built once
+-- per band: a stone's edge is painted on every repaint and sqrt is not free.
+local function bandFor(from, to)
+    local key = from * 100 + to
+    local band = band_cache[key]
+    if band then return band end
+    band = {}
+    local reach = math.ceil(to)
+    for dy = -reach, reach do
+        for dx = -reach, reach do
+            local d = math.sqrt(dx * dx + dy * dy)
+            if d >= from and d < to then
+                band[#band + 1] = { dx, dy, d }
+            end
+        end
+    end
+    band_cache[key] = band
+    return band
+end
+
+-- Blends `color` over the annulus [r_in, r_out], a pixel of fade at each edge
+-- and solid in between. Both edges have to fade: the fill underneath is a
+-- Bresenham disc, and where it met a solid band its polygon sides showed
+-- through as an octagon. The band must therefore be two pixels wide or its
+-- middle is all gradient -- a narrower one left white stones grey and broken.
+local function paintBand(bb, cx, cy, r_in, r_out, color)
+    for _, px in ipairs(bandFor(r_in - 0.5, r_out + 0.5)) do
+        local cov = math.min(r_out + 0.5 - px[3], px[3] - r_in + 0.5)
+        if cov > 0 then
+            local x, y = cx + px[1], cy + px[2]
+            -- setPixel does not bounds-check, and a stone on the last line
+            -- sits one pixel from the edge of the panel.
+            if x >= 0 and y >= 0 and x < bb.w and y < bb.h then
+                local a = math.floor(math.min(1, cov) * 255)
+                if a >= 255 then
+                    bb:setPixel(x, y, color)
+                else
+                    bb:getPixel(x, y):blend(color, a)
+                end
+            end
+        end
+    end
+end
+
+-- ---------------------------------------------------------------------------
 -- GoBoardWidget — Go is played on the intersections of an n×n grid of
 -- lines, not inside filled cells, so this widget draws its own grid rather
 -- than reusing GridWidgetBase's filled-cell model (as othello/memory do).
@@ -120,17 +182,26 @@ function GoBoardWidget:paintTo(bb, x, y)
         end
     end
 
-    -- Stones
+    -- Stones: a solid core one pixel short, then the soft rim. The white
+    -- stone's outline is the rim itself, so it keeps the width it had.
+    local stone_r = self.stone_r
+    local edge_w  = math.max(1, t)
     for r = 1, n do
         for c = 1, n do
             local v = board.grid[r][c]
             if v ~= 0 then
                 local px, py = self:_toXY(r, c)
+                local cx, cy = x + px, y + py
                 if v == 1 then
-                    bb:paintCircle(x + px, y + py, self.stone_r, C_BLACK)
+                    bb:paintCircle(cx, cy, stone_r - 1, C_BLACK)
+                    paintBand(bb, cx, cy, stone_r - 1, stone_r, C_BLACK)
                 else
-                    bb:paintCircle(x + px, y + py, self.stone_r, C_WHITE)
-                    bb:paintCircle(x + px, y + py, self.stone_r, C_STONE_EDGE, t)
+                    -- The outline is that band: it starts past a fill two
+                    -- pixels inside the stone, so both its edges fade and the
+                    -- Display setting's line width still sets its weight.
+                    local core = math.max(1, stone_r - edge_w - 1)
+                    bb:paintCircle(cx, cy, core, C_WHITE)
+                    paintBand(bb, cx, cy, core, stone_r, C_STONE_EDGE)
                 end
             end
         end
