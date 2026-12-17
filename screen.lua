@@ -192,6 +192,7 @@ function GoScreen:buildLayout()
     local title_bar = self:buildTitleBar(_("Go"), function()
         local items = {
             { text = _("New game"),     callback = function() self:onNewGame() end },
+            { text = _("Undo"),         callback = function() self:onUndo() end },
             { text = T(_("Size: %1"), self:_sizeLabel()), callback = function() self:openSizeMenu() end },
             { text = self:getOpponentButtonText(), callback = function() self:toggleOpponent() end },
             { text = _("Pass"),         callback = function() self:onPass() end },
@@ -295,6 +296,34 @@ function GoScreen:onPass()
         self:updateStatus()
         self:maybeRunAI()
     end
+end
+
+-- ---------------------------------------------------------------------------
+-- Undo
+--
+-- Back to before the last move -- and, against the computer, before its reply
+-- too: leaving White to move would only make it play the same stone again.
+-- Two humans on the device go back one move per press. The board holds the
+-- states (GoBoard:undo()); this only decides how far to go.
+-- ---------------------------------------------------------------------------
+
+function GoScreen:onUndo()
+    local board = self.board
+    if not board:canUndo() then
+        self:updateStatus(_("Nothing to undo."))
+        return
+    end
+    -- A computer move still waiting belongs to the position being taken back.
+    self:cancelScheduled()
+    self.ai_thinking = false
+    self:clearSuggestion()
+    repeat
+        board:undo()
+    until not self:isSolo() or board.turn ~= AI_COLOR or not board:canUndo()
+
+    self.board_widget:refresh(self)
+    self.plugin:saveState(self:serializeState())
+    self:updateStatus(_("Last move undone."))
 end
 
 function GoScreen:onNewGame()

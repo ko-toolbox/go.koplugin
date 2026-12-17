@@ -76,6 +76,7 @@ function GoBoard:reset(size_id)
     self.last_move                   = nil
     self.ko_forbidden_hash             = nil
     self.final_score                     = nil
+    self._undo                           = {}
 end
 
 -- Orthogonal flood-fill of the group containing (r,c) on `grid` (a scratch
@@ -201,6 +202,7 @@ function GoBoard:placeStone(r, c)
     end
 
     local prev_hash = hashGrid(self.grid, n)
+    self:_saveUndo()
     self.grid = scratch
     self.captures[self.turn] = self.captures[self.turn] + captured
     self.pass_count = 0
@@ -222,6 +224,7 @@ end
 -- Returns "ok" | "ended"
 function GoBoard:pass()
     if self.status ~= "playing" then return "ended" end
+    self:_saveUndo()
     self.pass_count = self.pass_count + 1
     self.ko_forbidden_hash = nil
     self.last_move = nil
@@ -420,6 +423,42 @@ function GoBoard:computeWinner()
     self.final_score = { black = score.black, white = score.white + KOMI }
     self.winner = (self.final_score.black > self.final_score.white) and "black" or "white"
     return self.final_score
+end
+
+-- ---------------------------------------------------------------------------
+-- Undo
+--
+-- One snapshot of the whole board before every move, in the same shape
+-- serialize() produces, so undo is just load() on the previous state -- which
+-- also brings back captured stones, the ko ban, the pass count and a game
+-- that a double pass had ended. In memory only: a reopened game starts with
+-- nothing to undo.
+-- ---------------------------------------------------------------------------
+
+-- A 19×19 snapshot is a few KB; 300 of them stay around 2 MB at worst, and
+-- 300 moves is longer than a real game.
+local UNDO_LIMIT = 300
+
+function GoBoard:_saveUndo()
+    local stack = self._undo
+    stack[#stack + 1] = self:serialize()
+    if #stack > UNDO_LIMIT then table.remove(stack, 1) end
+end
+
+function GoBoard:canUndo()
+    return #self._undo > 0
+end
+
+-- Returns false when there is no move to take back.
+-- The komi is a setting, not part of the position: taking a move back does
+-- not take the komi back with it.
+function GoBoard:undo()
+    local snap = table.remove(self._undo)
+    if not snap then return false end
+    local komi = self.komi
+    local ok = self:load(snap)
+    self.komi = komi
+    return ok
 end
 
 -- ---------------------------------------------------------------------------
