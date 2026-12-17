@@ -59,11 +59,22 @@ GoBoard.KOMI = KOMI
 function GoBoard:new(opts)
     opts = opts or {}
     local obj = setmetatable({}, self)
-    obj:reset(opts.size_id)
+    obj:reset(opts.size_id, opts.komi)
     return obj
 end
 
-function GoBoard:reset(size_id)
+-- Komi is always a half point (n + 0.5): a whole number could leave the game
+-- level, and a tie cannot be awarded to anyone. Everything that sets a komi
+-- goes through here, saved games included.
+local function snapKomi(komi)
+    komi = tonumber(komi)
+    if not komi then return KOMI end
+    return math.floor(komi) + 0.5
+end
+
+-- One game: board, turn and score. komi is per game (the screen keeps the
+-- setting), so a saved game is scored with the komi it was played with.
+function GoBoard:reset(size_id, komi)
     local cfg = getSizeConfig(size_id or self.size_id)
     self.size_id           = cfg.id
     self.n                 = cfg.n
@@ -76,6 +87,7 @@ function GoBoard:reset(size_id)
     self.last_move                   = nil
     self.ko_forbidden_hash             = nil
     self.final_score                     = nil
+    self.komi                             = snapKomi(komi or self.komi)
 end
 
 -- Orthogonal flood-fill of the group containing (r,c) on `grid` (a scratch
@@ -415,10 +427,23 @@ function GoBoard:scoreTerritory()
     return score
 end
 
+-- Changing komi after the end re-scores the game, so the result line follows
+-- the setting straight away.
+function GoBoard:setKomi(komi)
+    self.komi = snapKomi(komi)
+    if self.status == "ended" then self:computeWinner() end
+end
+
 function GoBoard:computeWinner()
     local score = self:scoreTerritory()
-    self.final_score = { black = score.black, white = score.white + KOMI }
-    self.winner = (self.final_score.black > self.final_score.white) and "black" or "white"
+    self.final_score = { black = score.black, white = score.white + self.komi }
+    if self.final_score.black > self.final_score.white then
+        self.winner = "black"
+    elseif self.final_score.white > self.final_score.black then
+        self.winner = "white"
+    else
+        self.winner = "draw"   -- only reachable with a whole-number komi
+    end
     return self.final_score
 end
 
@@ -443,6 +468,7 @@ function GoBoard:serialize()
         pass_count        = self.pass_count,
         ko_forbidden_hash = self.ko_forbidden_hash,
         final_score       = self.final_score,
+        komi              = self.komi,
     }
 end
 
@@ -472,6 +498,7 @@ function GoBoard:load(data)
     self.pass_count         = data.pass_count or 0
     self.ko_forbidden_hash    = data.ko_forbidden_hash
     self.final_score             = data.final_score
+    self.komi                    = snapKomi(data.komi or self.komi)
     self.last_move                 = nil
     return true
 end

@@ -19,4 +19,7 @@ return {
     ["Suggest a move"] = { fr = "Suggérer un coup", es = "Sugerir una jugada", de = "Zug vorschlagen" },
     ["Thinking…"] = { fr = "Réflexion…", es = "Pensando…", de = "Denke nach…" },
     ["Suggested move highlighted"] = { fr = "Coup suggéré en surbrillance", es = "Jugada sugerida resaltada", de = "Vorgeschlagener Zug hervorgehoben" },
+    ["Komi"] = { fr = "Komi", es = "Komi", de = "Komi" },
+    ["Custom…"] = { fr = "Personnalisé…", es = "Personalizado…", de = "Eigene…" },
+    ["Draw: Black %1  White %2"] = { fr = "Partie nulle : Noir %1  Blanc %2", es = "Empate: Negro %1  Blanco %2", de = "Unentschieden: Schwarz %1  Weiß %2" },
 }

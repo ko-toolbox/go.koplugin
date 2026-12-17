@@ -20,6 +20,7 @@ local T               = require("ffi/util").template
 local BoardZoom  = require("board_zoom")
 local MenuHelper = require("menu_helper")
 local ScreenBase = require("screen_base")
+local SpinWidget = require("ui/widget/spinwidget")
 
 local GoBoard       = lrequire("board")
 local GoBoardWidget = lrequire("board_widget")
@@ -57,7 +58,7 @@ local GoScreen = ScreenBase:extend{}
 function GoScreen:init()
     local state   = self.plugin:loadState()
     local size_id = self.plugin:getSetting("size_id", GoBoard.DEFAULT_SIZE)
-    self.board = GoBoard:new{ size_id = size_id }
+    self.board = GoBoard:new{ size_id = size_id, komi = self:getKomiSetting() }
     if not self.board:load(state) then
         self.board:reset(size_id)
     end
@@ -114,9 +115,14 @@ function GoScreen:maybeRunAI()
             self.board_widget:refresh(self)
             self:updateStatus()
         else
-            board:pass()
-            self.board_widget:refresh(self)
-            self:updateStatus(_("The computer passed."))
+            -- This pass can be the second one. When it ends the game the score
+            -- has to be shown, not a note that the computer passed.
+            if board:pass() == "ended" then
+                self:showResult()
+            else
+                self.board_widget:refresh(self)
+                self:updateStatus(_("The computer passed."))
+            end
         end
         self.plugin:saveState(self:serializeState())
     end)
@@ -186,6 +192,92 @@ function GoScreen:serializeState()
     return self.board:serialize()
 end
 
+-- ---------------------------------------------------------------------------
+-- Komi
+--
+-- Half points keep draws off the board, so the choices are the usual ones
+-- (and 7.5, the even value for the area scoring this game uses); anything else
+-- goes through a spinner. The setting is remembered and applies to the game
+-- in progress -- an ended game is re-scored at once.
+-- ---------------------------------------------------------------------------
+
+-- Half points only: a whole komi could leave the game level (see snapKomi).
+local KOMI_CHOICES = { 0.5, 5.5, 6.5, 7.5 }
+
+-- Trimmed to the decimals the value actually has: 6.5, 0.5.
+function GoScreen:_komiLabel(komi)
+    return string.format("%g", komi or self.board.komi)
+end
+
+function GoScreen:getKomiSetting()
+    return self.plugin:getSetting("komi", GoBoard.KOMI)
+end
+
+function GoScreen:setKomi(komi)
+    komi = tonumber(komi)
+    if not komi then return end
+    self.board:setKomi(komi)                 -- snaps to a half point
+    self.plugin:saveSetting("komi", self.board.komi)
+    self.plugin:saveState(self:serializeState())
+    self:updateStatus()   -- an ended game shows the re-scored result
+end
+
+function GoScreen:onKomi()
+    local current = self.board.komi
+    local items, seen = {}, {}
+    local function add(value)
+        value = tonumber(value)
+        if seen[value] then return end
+        seen[value] = true
+        items[#items + 1] = { id = value, text = self:_komiLabel(value) }
+    end
+    for _, value in ipairs(KOMI_CHOICES) do add(value) end
+    add(current)  -- a value typed in earlier keeps its tick
+    items[#items + 1] = { id = "custom", text = _("Custom…") }
+
+    MenuHelper.openPickerMenu{
+        title      = _("Komi"),
+        items      = items,
+        current_id = current,
+        parent     = self,
+        on_select  = function(id)
+            if id == "custom" then return self:askKomi() end
+            self:setKomi(id)
+        end,
+    }
+end
+
+function GoScreen:askKomi()
+    UIManager:show(SpinWidget:new{
+        title_text = _("Komi"),
+        value      = self.board.komi,
+        value_min  = 0.5,
+        value_max  = 100.5,
+        value_step = 1,            -- only walks half points
+        precision  = "%2.1f",
+        callback   = function(widget) self:setKomi(widget.value) end,
+    })
+end
+
+-- ---------------------------------------------------------------------------
+-- Result
+-- ---------------------------------------------------------------------------
+
+-- A whole-number komi can leave the sides level, so this is not always a win.
+function GoScreen:_resultText()
+    local fs = self.board.final_score
+    if self.board.winner == "draw" then
+        return T(_("Draw: Black %1  White %2"), fs.black, fs.white)
+    end
+    local label = self.board.winner == "black" and _("Black side") or _("White side")
+    return T(_("%1 wins! Black: %2  White: %3"), label, fs.black, fs.white)
+end
+
+function GoScreen:showResult()
+    self:updateStatus()
+    self:showMessage(self:_resultText(), 5)
+end
+
 function GoScreen:buildLayout()
     local is_landscape = self:isLandscape()
 
@@ -193,9 +285,11 @@ function GoScreen:buildLayout()
         local items = {
             { text = _("New game"),     callback = function() self:onNewGame() end },
             { text = T(_("Size: %1"), self:_sizeLabel()), callback = function() self:openSizeMenu() end },
+            { text = T(_("Komi: %1"), self:_komiLabel()), callback = function() self:onKomi() end },
             { text = self:getOpponentButtonText(), callback = function() self:toggleOpponent() end },
             { text = _("Pass"),         callback = function() self:onPass() end },
-            self:makeRulesButtonConfig(GAME_RULES_EN, GAME_RULES_FR),
+            self:makeRulesButtonConfig(T(GAME_RULES_EN, self:_komiLabel()),
+                                       T(GAME_RULES_FR, self:_komiLabel())),
         }
         -- Only on the human's turn against the computer, right after "New game".
         if self:canSuggest() then
@@ -301,7 +395,7 @@ function GoScreen:onNewGame()
     self:cancelScheduled()  -- an AI move still pending belongs to the old game
     self:clearSuggestion()
     self.ai_thinking = false
-    self.board:reset(self.plugin:getSetting("size_id", GoBoard.DEFAULT_SIZE))
+    self.board:reset(self.plugin:getSetting("size_id", GoBoard.DEFAULT_SIZE), self:getKomiSetting())
     self.plugin:saveState(self.board:serialize())
     self:buildLayout()
     UIManager:setDirty(self, function() return "ui", self.dimen end)
@@ -323,7 +417,7 @@ function GoScreen:openSizeMenu()
             self:cancelScheduled()  -- a pending AI move belongs to the old board
             self:clearSuggestion()
             self.ai_thinking = false
-            self.board:reset(id)
+            self.board:reset(id, self:getKomiSetting())
             self.plugin:saveState(self.board:serialize())
             self:buildLayout()
             UIManager:setDirty(self, function() return "ui", self.dimen end)
@@ -345,9 +439,7 @@ function GoScreen:updateStatus(msg)
     if msg then
         status = msg
     elseif self.board.status == "ended" then
-        local fs = self.board.final_score
-        local winner_label = self.board.winner == "black" and _("Black side") or _("White side")
-        status = T(_("%1 wins! Black: %2  White: %3"), winner_label, fs.black, fs.white)
+        status = self:_resultText()
     else
         status = self:joinStatus(
             T("%1×%1", self.board.n),
